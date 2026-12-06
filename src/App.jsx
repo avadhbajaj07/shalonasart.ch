@@ -50,11 +50,11 @@ function AppContent() {
 
   // Load live artworks from Supabase on mount & listen for live updates
   useEffect(() => {
-    loadArtworksFromSupabase();
-    const handleArtworksUpdate = () => {
-      setArtworkList(getLiveArtworks());
+    const handleArtworksUpdate = (event) => {
+      setArtworkList(event.detail);
     };
     window.addEventListener('shalona_artworks_updated', handleArtworksUpdate);
+    loadArtworksFromSupabase();
     return () => window.removeEventListener('shalona_artworks_updated', handleArtworksUpdate);
   }, []);
 

@@ -8,9 +8,8 @@ import {
   saveArtwork, 
   updateArtwork,
   deleteArtwork,
-  resetToDefaultArtworks,
   reorderArtworks,
-  loadArtworksFromSupabase,
+  loadAdminArtworks,
   uploadArtworkImageToSupabase,
   saveJournal, 
   updateJournal,
@@ -19,7 +18,6 @@ import {
   getJournalCategories, 
   addJournalCategory, 
   compressImageFile,
-  getLiveArtworks,
   getLiveJournals,
   exportStudioBackup
 } from '../utils/studioStore';
@@ -57,22 +55,11 @@ import {
 import AdminEmailSystem from '../components/AdminEmailSystem';
 import { getStudioEmails } from '../utils/sourceOfTruthStore';
 
-// Cryptographic SHA-256 hash for studio portal security.
-// Plaintext password is never exposed in client bundles or UI.
-const ADMIN_PASSWORD_HASH = '7ab1ab279bd7b73915a7819c5cd3dca1f15ad37905ce69615b5f663e57213753';
-
-async function hashPassword(plainText) {
-  const encoder = new TextEncoder();
-  const data = encoder.encode(plainText);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-}
+const STUDIO_EMAIL = 'info@shalonasart.ch';
 
 export default function AdminPage() {
-  const [isAuthenticated, setIsAuthenticated] = useState(() => {
-    return localStorage.getItem('shalona_admin_auth') === 'true';
-  });
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
   const [passwordInput, setPasswordInput] = useState('');
   const [authError, setAuthError] = useState('');
 
@@ -127,6 +114,8 @@ export default function AdminPage() {
 
   // Data State
   const [allArtworks, setAllArtworks] = useState([]);
+  const [inventoryError, setInventoryError] = useState('');
+  const [isLoadingInventory, setIsLoadingInventory] = useState(true);
   const [allJournals, setAllJournals] = useState([]);
 
   // Modals State
@@ -136,6 +125,7 @@ export default function AdminPage() {
 
   // Edit Artwork Form State
   const [editArtTitle, setEditArtTitle] = useState('');
+  const [editArtworkError, setEditArtworkError] = useState('');
   const [editArtCategory, setEditArtCategory] = useState('Abstract');
   const [editArtCategory2, setEditArtCategory2] = useState('');
   const [editArtDimensions, setEditArtDimensions] = useState('');
@@ -168,48 +158,38 @@ export default function AdminPage() {
   const editArtFileInputRef = useRef(null);
   const editJournalFileInputRef = useRef(null);
 
-  // Check Supabase session on mount
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session?.user) {
-        setIsAuthenticated(true);
-        localStorage.setItem('shalona_admin_auth', 'true');
-      }
-    });
-
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (session?.user) {
-        setIsAuthenticated(true);
-        localStorage.setItem('shalona_admin_auth', 'true');
-      }
+      const user = session?.user;
+      setIsAuthenticated(Boolean(user?.email_confirmed_at && user.email?.toLowerCase() === STUDIO_EMAIL));
+      setIsCheckingSession(false);
     });
-
     return () => subscription.unsubscribe();
   }, []);
 
-  // Reload master data
   const reloadData = async () => {
+    setIsLoadingInventory(true);
+    setInventoryError('');
+    setAllJournals(getLiveJournals());
     try {
-      await loadArtworksFromSupabase();
-      const arts = getLiveArtworks();
-      const journs = getLiveJournals();
-      setAllArtworks(arts);
-      setAllJournals(journs);
-      setCategories(getCategories());
-    } catch (e) {
-      console.error(e);
+      const artworks = await loadAdminArtworks();
+      setAllArtworks(artworks);
+      setCategories([...new Set([...getCategories(), ...artworks.flatMap(art => art.categories)])]);
+      return true;
+    } catch (error) {
+      setInventoryError(error.message || 'Could not load the artwork inventory.');
+      return false;
+    } finally {
+      setIsLoadingInventory(false);
     }
   };
 
   useEffect(() => {
-    if (isAuthenticated) {
-      reloadData();
-    }
+    if (isAuthenticated) reloadData();
   }, [isAuthenticated]);
 
-  // Auth Submit (Supabase Auth email + password with studio hash fallback)
-  const handleLogin = async (e) => {
-    e.preventDefault();
+  const handleLogin = async (event) => {
+    event.preventDefault();
     if (!passwordInput.trim()) {
       setAuthError('Please enter the studio password.');
       return;
@@ -217,48 +197,22 @@ export default function AdminPage() {
 
     setIsLoggingIn(true);
     setAuthError('');
-
     try {
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email: 'info@shalonasart.ch',
+      const { error } = await supabase.auth.signInWithPassword({
+        email: STUDIO_EMAIL,
         password: passwordInput.trim(),
       });
-
-      if (!error && data?.session) {
-        setIsAuthenticated(true);
-        localStorage.setItem('shalona_admin_auth', 'true');
-        setAuthError('');
-        return;
-      }
-
-      // Check SHA-256 hash fallback
-      const computedHash = await hashPassword(passwordInput.trim());
-      if (computedHash === ADMIN_PASSWORD_HASH) {
-        setIsAuthenticated(true);
-        localStorage.setItem('shalona_admin_auth', 'true');
-        setAuthError('');
-      } else {
-        setAuthError('Incorrect studio password. Access denied.');
-      }
-    } catch (err) {
-      console.warn('Supabase auth error, checking hash:', err);
-      const computedHash = await hashPassword(passwordInput.trim());
-      if (computedHash === ADMIN_PASSWORD_HASH) {
-        setIsAuthenticated(true);
-        localStorage.setItem('shalona_admin_auth', 'true');
-        setAuthError('');
-      } else {
-        setAuthError('Incorrect studio password.');
-      }
+      if (error) setAuthError('Could not sign in. Check the studio password and try again.');
+      else setPasswordInput('');
+    } catch {
+      setAuthError('Could not connect to the studio. Please try again.');
     } finally {
       setIsLoggingIn(false);
     }
   };
 
   const handleLogout = async () => {
-    await supabase.auth.signOut().catch(() => {});
-    setIsAuthenticated(false);
-    localStorage.removeItem('shalona_admin_auth');
+    await supabase.auth.signOut();
     setPasswordInput('');
   };
 
@@ -424,7 +378,7 @@ export default function AdminPage() {
         imagePath: storagePath,
         featured: false,
         isPublished: true,
-      });
+      }, allArtworks);
 
       setSuccessMessage(`Artwork "${newArt.title}" has been saved to Supabase and is now LIVE on the website!`);
       setLastPublishedLink(isUnfinished ? '/unfinished-works' : `/arts/${newArt.slug}`);
@@ -449,6 +403,7 @@ export default function AdminPage() {
   // Open Edit Modal for an Artwork
   const handleStartEditArtwork = (art) => {
     setEditingArtwork(art);
+    setEditArtworkError('');
     setEditArtTitle(art.title || '');
     const cats = (art.category || 'Abstract').split(',').map(s => s.trim()).filter(Boolean);
     setEditArtCategory(cats[0] || 'Abstract');
@@ -463,84 +418,84 @@ export default function AdminPage() {
     setEditArtImageMeta(null);
   };
 
-  // Save Artwork Edits (Update Existing / Old Artworks in Supabase)
-  const handleSaveArtworkEdit = async (e) => {
-    e.preventDefault();
-    if (!editingArtwork) return;
+  const handleSaveArtworkEdit = async (event) => {
+    event.preventDefault();
+    if (!editingArtwork || isSubmittingEditArt) return;
 
+    const title = editArtTitle.trim();
+    if (!title) {
+      setEditArtworkError('Enter an artwork title.');
+      return;
+    }
+
+    setIsSubmittingEditArt(true);
+    setEditArtworkError('');
     try {
-      setIsSubmittingEditArt(true);
-      const isUnfinished = editArtCategory === 'Unfinished Works';
-      const status = isUnfinished && editArtStatus === 'Available' ? 'In Progress' : editArtStatus;
-      const combinedCategory = editArtCategory2 && editArtCategory2 !== editArtCategory
-        ? `${editArtCategory}, ${editArtCategory2}`
-        : editArtCategory;
+      const category = [editArtCategory, editArtCategory2]
+        .filter((name, index, names) => name && names.indexOf(name) === index).join(', ');
+      const categoryChanged = category !== editingArtwork.categories.slice(0, 2).join(', ');
+      const statusChanged = editArtStatus !== editingArtwork.status;
+      const status = (categoryChanged || statusChanged) && editArtCategory === 'Unfinished Works' && editArtStatus === 'Available'
+        ? 'In Progress'
+        : editArtStatus;
+      const fields = {};
 
-      let uploadedUrl = editArtImage;
-      let storagePath = editingArtwork.imagePath;
-
-      if (editArtImageMeta) {
-        try {
-          const uploadRes = await uploadArtworkImageToSupabase(editArtImageMeta, editArtTitle);
-          uploadedUrl = uploadRes.url;
-          storagePath = uploadRes.path;
-        } catch (uploadErr) {
-          console.error('Storage upload error:', uploadErr);
-          alert('Failed to upload replacement image: ' + (uploadErr.message || 'Storage error'));
-          setIsSubmittingEditArt(false);
-          return;
-        }
+      if (title !== editingArtwork.title) fields.title = title;
+      if (categoryChanged) fields.category = category;
+      if (status !== editingArtwork.status) fields.status = status;
+      if (editArtDimensions !== editingArtwork.dimensions) fields.dimensions = editArtDimensions.trim();
+      if (editArtMedium !== editingArtwork.medium) fields.medium = editArtMedium.trim();
+      if (editArtYear !== editingArtwork.year) fields.year = editArtYear.trim();
+      if (editArtPhilosophy !== (editingArtwork.philosophy || editingArtwork.caption || '')) {
+        fields.philosophy = editArtPhilosophy.trim();
+        fields.caption = fields.philosophy;
       }
 
-      const updated = await updateArtwork(editingArtwork.id, {
-        title: editArtTitle.trim() || 'Untitled Stillness',
-        category: combinedCategory,
-        dimensions: editArtDimensions.trim(),
-        medium: editArtMedium.trim(),
-        year: editArtYear.trim(),
-        philosophy: editArtPhilosophy.trim(),
-        caption: editArtPhilosophy.trim(),
-        status,
-        image: uploadedUrl,
-        imagePath: storagePath,
-      });
+      if (editArtImageMeta) {
+        const uploaded = await uploadArtworkImageToSupabase(editArtImageMeta, editingArtwork.slug);
+        fields.image = uploaded.url;
+        fields.thumbnail = uploaded.url;
+        fields.imagePath = uploaded.path;
+      }
 
-      setSuccessMessage(`Updated "${updated.title}" successfully in Supabase! Changes are live on the website.`);
-      setLastPublishedLink(isUnfinished ? '/unfinished-works' : `/arts/${updated.slug}`);
+      const updated = await updateArtwork(editingArtwork, fields);
+      setAllArtworks(list => list.map(art => art.id === updated.id ? updated : art));
+      setSuccessMessage(`Saved “${updated.title}”.`);
+      setLastPublishedLink(updated.isPublished
+        ? updated.primaryCategory === 'Unfinished Works' ? '/unfinished-works' : `/arts/${updated.slug}`
+        : null);
       setEditingArtwork(null);
-      await reloadData();
-    } catch (err) {
-      alert('Failed to update artwork: ' + (err.message || 'Error'));
-      console.error(err);
+    } catch (error) {
+      setEditArtworkError(error.message || 'Could not save the artwork. Please try again.');
     } finally {
       setIsSubmittingEditArt(false);
     }
   };
 
-  // Quick 1-click Sold Tag Toggle directly from Inventory Table
   const handleQuickToggleSold = async (art) => {
-    const isCurrentlySold = art.isSold || art.status === 'Sold' || art.status === 'Private Collection' || (art.status || '').toLowerCase().includes('sold');
-    const newStatus = isCurrentlySold ? 'Available' : 'Sold';
+    const newStatus = art.isSold
+      ? art.primaryCategory === 'Unfinished Works' ? 'In Progress' : 'Available'
+      : 'Sold';
     try {
-      await updateArtwork(art.id, { status: newStatus });
+      await updateArtwork(art, { status: newStatus });
       await reloadData();
-      setSuccessMessage(`"${art.title}" marked as ${newStatus === 'Sold' ? 'SOLD (Private Collection)' : 'Available'}! Changes are live.`);
-    } catch (err) {
-      alert('Failed to update status: ' + (err.message || 'Error'));
-      console.error(err);
+      setSuccessMessage(`“${art.title}” marked as ${newStatus}.`);
+    } catch (error) {
+      alert(error.message);
     }
   };
 
-  // Delete Artwork (Works for ALL artworks: old and new)
-  const handleDeleteArtwork = async (id, title) => {
-    if (window.confirm(`Are you sure you want to permanently delete "${title}" from the website and Supabase database? This will remove it from all gallery collections and pages.`)) {
-      await deleteArtwork(id);
+  const handleDeleteArtwork = async (art) => {
+    if (!window.confirm(`Are you sure you want to permanently delete “${art.title}”?`)) return;
+    try {
+      await deleteArtwork(art);
       await reloadData();
-      setSuccessMessage(`"${title}" has been deleted from Supabase and the website.`);
+      setSuccessMessage(`“${art.title}” has been deleted.`);
+    } catch (error) {
+      alert(error.message);
     }
   };
 
-  // Reorder Artwork (Move Up / Down)
   const handleMoveArtwork = async (index, direction) => {
     const targetIndex = index + direction;
     if (targetIndex < 0 || targetIndex >= allArtworks.length) return;
@@ -548,27 +503,28 @@ export default function AdminPage() {
     const newList = [...allArtworks];
     const [moved] = newList.splice(index, 1);
     newList.splice(targetIndex, 0, moved);
-
-    setAllArtworks(newList);
-    await reorderArtworks(newList);
-    setSuccessMessage(`Reordered "${moved.title}" successfully.`);
-  };
-
-  // Toggle Live / Draft Published Status
-  const handleTogglePublished = async (art) => {
-    const nextPublished = !(art.isPublished ?? true);
-    await updateArtwork(art.id, { isPublished: nextPublished });
-    await reloadData();
-    setSuccessMessage(`"${art.title}" is now ${nextPublished ? 'Live on Website' : 'Hidden (Draft)'}.`);
-  };
-
-  // Reset to Original 51 Artworks
-  const handleResetArtworks = async () => {
-    if (window.confirm('Reload all artworks directly from Supabase database?')) {
-      await resetToDefaultArtworks();
-      await reloadData();
-      setSuccessMessage('Artworks refreshed from Supabase database.');
+    try {
+      await reorderArtworks(newList);
+      setAllArtworks(newList);
+      setSuccessMessage(`Reordered “${moved.title}”.`);
+    } catch (error) {
+      alert(error.message);
     }
+  };
+
+  const handleTogglePublished = async (art) => {
+    const nextPublished = !art.isPublished;
+    try {
+      await updateArtwork(art, { isPublished: nextPublished });
+      await reloadData();
+      setSuccessMessage(`“${art.title}” is now ${nextPublished ? 'live on the website' : 'a draft'}.`);
+    } catch (error) {
+      alert(error.message);
+    }
+  };
+
+  const handleResetArtworks = async () => {
+    if (await reloadData()) setSuccessMessage('Artwork inventory refreshed.');
   };
 
   // Submit New Journal
@@ -716,6 +672,10 @@ export default function AdminPage() {
   // =========================================================================
   // VIEW 1: AUTHENTICATION GATE
   // =========================================================================
+  if (isCheckingSession) {
+    return <p className="p-10 text-center" role="status">Checking studio session…</p>;
+  }
+
   if (!isAuthenticated) {
     return (
       <div className="min-h-screen py-20 px-4 sm:px-6 flex items-center justify-center bg-[#F6F4EF] text-[#2A2A2A]">
@@ -827,7 +787,7 @@ export default function AdminPage() {
           {/* Right Utility Actions */}
           <div className="flex items-center gap-2 sm:gap-3">
             <button
-              onClick={exportStudioBackup}
+              onClick={() => exportStudioBackup(allArtworks)}
               className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#FAF8F3] hover:bg-[#EAE6DE] text-xs font-sans text-[#2A2A2A] border border-[#DCD9D0] transition-colors"
               title="Download Full JSON backup"
             >
@@ -1555,10 +1515,10 @@ export default function AdminPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5E2D9]">
-                  {filteredInventoryArtworks.length === 0 ? (
+                  {isLoadingInventory || inventoryError || filteredInventoryArtworks.length === 0 ? (
                     <tr>
                       <td colSpan="7" className="py-12 text-center text-[#7A7770]">
-                        No artworks matched your search criteria.
+                        {isLoadingInventory ? 'Loading artwork inventory…' : inventoryError || 'No artworks matched your search criteria.'}
                       </td>
                     </tr>
                   ) : (
@@ -1728,7 +1688,7 @@ export default function AdminPage() {
 
                               {/* Delete Artwork */}
                               <button
-                                onClick={() => handleDeleteArtwork(art.id, art.title)}
+                                onClick={() => handleDeleteArtwork(art)}
                                 className="p-1.5 rounded-lg text-[#7A7770] hover:text-red-600 hover:bg-red-50 transition-colors"
                                 title="Delete artwork"
                               >
@@ -2076,12 +2036,12 @@ export default function AdminPage() {
           EDIT ARTWORK MODAL (WORKS FOR ANY OLD OR NEW ARTWORK!)
           ===================================================================== */}
       {editingArtwork && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm p-4 overflow-y-auto flex items-center justify-center animate-fade-in">
-          <div className="w-full max-w-2xl bg-white rounded-2xl p-6 sm:p-8 shadow-2xl border border-[#DCD9D0] my-8 space-y-6">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm p-4 overflow-y-auto flex animate-fade-in">
+          <div role="dialog" aria-modal="true" aria-labelledby="edit-artwork-heading" className="w-full max-w-2xl bg-white rounded-2xl p-6 sm:p-8 shadow-2xl border border-[#DCD9D0] m-auto space-y-6">
             
             <div className="flex items-center justify-between border-b border-gray-100 pb-4">
               <div>
-                <h3 className="font-serif text-2xl font-light text-[#2A2A2A]">
+                <h3 id="edit-artwork-heading" className="font-serif text-2xl font-light text-[#2A2A2A]">
                   Edit Artwork Details
                 </h3>
                 <p className="text-xs text-[#7A7770] mt-0.5">
@@ -2129,11 +2089,12 @@ export default function AdminPage() {
 
               {/* Title */}
               <div>
-                <label className="block text-[11px] uppercase tracking-wider text-[#7A7770] font-semibold mb-1">
+                <label htmlFor="edit-artwork-title" className="block text-[11px] uppercase tracking-wider text-[#7A7770] font-semibold mb-1">
                   Title
                 </label>
                 <input
                   type="text"
+                  id="edit-artwork-title"
                   required
                   value={editArtTitle}
                   onChange={(e) => setEditArtTitle(e.target.value)}
@@ -2261,6 +2222,8 @@ export default function AdminPage() {
                 />
               </div>
 
+              {editArtworkError && <p role="alert" className="text-red-700">{editArtworkError}</p>}
+
               {/* Actions */}
               <div className="pt-4 border-t border-gray-100 flex items-center justify-end gap-3">
                 <button
@@ -2282,7 +2245,7 @@ export default function AdminPage() {
                       <span>Updating Supabase...</span>
                     </>
                   ) : (
-                    <span>Save Changes Live</span>
+                    <span>Save Changes</span>
                   )}
                 </button>
               </div>

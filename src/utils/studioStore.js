@@ -86,37 +86,54 @@ export function mapSupabaseToArtwork(row) {
   };
 }
 
-/**
- * Asynchronously fetch artworks from Supabase, sync to localStorage, and notify subscribers
- */
+function publishArtworkCache(artworks) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(MASTER_ARTWORKS_KEY, JSON.stringify(artworks));
+  } catch (error) {
+    console.warn('Could not cache artworks:', error);
+  }
+  window.dispatchEvent(new CustomEvent('shalona_artworks_updated', { detail: artworks }));
+}
+
+async function requestArtworkAdmin(action, payload = {}) {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) throw new Error('Sign in to manage artworks.');
+
+  const response = await fetch('/api/admin-artwork', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${session.access_token}`,
+    },
+    body: JSON.stringify({ action, ...payload }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result) {
+    throw new Error(result?.error || 'The artwork request could not be completed. Please try again.');
+  }
+  return result;
+}
+
+export async function loadAdminArtworks() {
+  const { data } = await requestArtworkAdmin('list');
+  if (!Array.isArray(data)) throw new Error('The inventory could not be loaded.');
+  return data.map(mapSupabaseToArtwork);
+}
+
+/** Refresh the public catalog without putting drafts in the public cache. */
 export async function loadArtworksFromSupabase() {
   try {
-    const { data, error } = await supabase
-      .from('artworks')
-      .select('*')
-      .order('sort_order', { ascending: true });
-
-    if (error) {
-      console.warn('Supabase fetch error, fallback to cache:', error.message);
-      return getLiveArtworks();
-    }
-
-    if (Array.isArray(data) && data.length > 0) {
-      const mapped = data.map(mapSupabaseToArtwork);
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem(MASTER_ARTWORKS_KEY, JSON.stringify(mapped));
-        } catch (storageErr) {
-          console.warn('localStorage quota warning on cache sync:', storageErr);
-        }
-        window.dispatchEvent(new CustomEvent('shalona_artworks_updated', { detail: mapped }));
-      }
-      return mapped;
-    }
-  } catch (err) {
-    console.warn('Network or Supabase load failure:', err.message);
+    const { data, error } = await supabase.from('artworks').select('*')
+      .eq('is_published', true).order('sort_order');
+    if (error) throw error;
+    const artworks = data.map(mapSupabaseToArtwork);
+    publishArtworkCache(artworks);
+    return artworks;
+  } catch (error) {
+    console.warn('Could not refresh the public catalog:', error);
+    return getLiveArtworks();
   }
-  return getLiveArtworks();
 }
 
 /**
@@ -235,14 +252,14 @@ export function getLiveArtworks() {
     const saved = typeof window !== 'undefined' ? localStorage.getItem(MASTER_ARTWORKS_KEY) : null;
     if (saved) {
       let parsed = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+      if (Array.isArray(parsed)) {
+        return parsed.filter(art => art.isPublished !== false);
       }
     }
-    return initialArtworks;
+    return initialArtworks.filter(art => art.isPublished !== false);
   } catch (e) {
     console.warn('Error loading master artworks:', e);
-    return initialArtworks;
+    return initialArtworks.filter(art => art.isPublished !== false);
   }
 }
 
@@ -298,27 +315,13 @@ export async function uploadArtworkImageToSupabase(fileOrMeta, slug) {
     }
 
     if (base64String) {
-      const res = await fetch('/api/admin-artwork', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'upload',
-          fileBase64: base64String,
-          filename,
-          slug: cleanSlug,
-          contentType: blob ? blob.type : 'image/jpeg',
-        }),
+      const { path, url } = await requestArtworkAdmin('upload', {
+        fileBase64: base64String,
+        filename,
+        slug: cleanSlug,
+        contentType: blob ? blob.type : 'image/jpeg',
       });
-
-      if (res.ok) {
-        const json = await res.json();
-        if (json.url) {
-          return {
-            path: json.path,
-            url: json.url,
-          };
-        }
-      }
+      if (url) return { path, url };
     }
 
     throw new Error('Could not upload image to storage via client or serverless API.');
@@ -331,13 +334,12 @@ export async function uploadArtworkImageToSupabase(fileOrMeta, slug) {
 /**
  * Add a new artwork (Saves directly to Supabase and updates local store)
  */
-export async function saveArtwork(artworkData) {
+export async function saveArtwork(artworkData, inventory) {
   // Validate input
   ArtworkInputSchema.parse(artworkData);
 
-  const list = getLiveArtworks();
   const slug = generateSlug(artworkData.title || `artwork-${Date.now()}`);
-  const sortOrder = list.length + 1;
+  const sortOrder = Math.max(0, ...inventory.map(art => art.sortOrder)) + 1;
 
   const dbStatus = (artworkData.status || 'Available').toLowerCase().includes('sold')
     ? 'sold'
@@ -370,291 +372,61 @@ export async function saveArtwork(artworkData) {
     is_locked: false,
   };
 
-  try {
-    let createdRow = null;
-
-    // 1. Try serverless admin endpoint backed by Service Role Key
-    try {
-      const res = await fetch('/api/admin-artwork', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'save', artworkData: row }),
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.data) createdRow = json.data;
-      }
-    } catch (apiErr) {
-      console.warn('API save fallback, using client Supabase:', apiErr.message);
-    }
-
-    // 2. Direct client fallback if API was unavailable
-    if (!createdRow) {
-      const { data, error } = await supabase
-        .from('artworks')
-        .insert(row)
-        .select()
-        .single();
-      if (!error && data) createdRow = data;
-      else if (error) console.warn('Client Supabase insert warning:', error.message);
-    }
-
-    const catArray = (artworkData.category || 'Abstract').split(',').map(s => s.trim()).filter(Boolean);
-    const isSold = dbStatus === 'sold' || dbStatus === 'not_for_sale';
-    const displayStatus = isSold ? 'Sold' : (dbStatus === 'in_progress' ? 'In Progress' : 'Available');
-
-    const createdArtwork = createdRow ? mapSupabaseToArtwork(createdRow) : {
-      id: Date.now().toString(),
-      ...artworkData,
-      category: artworkData.category || 'Abstract',
-      categories: catArray.length > 0 ? catArray : ['Abstract'],
-      primaryCategory: catArray[0] || 'Abstract',
-      secondaryCategory: catArray[1] || '',
-      status: displayStatus,
-      isSold,
-      slug,
-      sortOrder,
-      isPublished: true,
-      thumbnail: artworkData.thumbnail || artworkData.image,
-    };
-
-    const updated = [createdArtwork, ...list];
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem(MASTER_ARTWORKS_KEY, JSON.stringify(updated));
-      } catch (storageErr) {
-        console.warn('localStorage quota warning on save:', storageErr);
-      }
-      window.dispatchEvent(new CustomEvent('shalona_artworks_updated', { detail: updated }));
-    }
-    return createdArtwork;
-  } catch (e) {
-    console.error('Failed to save artwork:', e);
-    throw e;
-  }
+  const { data } = await requestArtworkAdmin('save', { artworkData: row });
+  if (!data) throw new Error('The database did not confirm the new artwork.');
+  await loadArtworksFromSupabase();
+  return mapSupabaseToArtwork(data);
 }
 
-/**
- * Update an existing artwork by ID (Works with Supabase and local store)
- */
-export async function updateArtwork(id, updatedFields) {
-  try {
-    const list = getLiveArtworks();
-    const index = list.findIndex(a => a.id === id || String(a.id) === String(id) || (a.slug && a.slug === updatedFields.slug));
-    if (index === -1) {
-      throw new Error(`Artwork with id ${id} not found`);
-    }
+/** Save only changed fields against the artwork’s permanent database ID. */
+export async function updateArtwork(artwork, fields) {
+  const updates = {};
+  const columnNames = {
+    title: 'title',
+    category: 'category',
+    dimensions: 'dimensions',
+    medium: 'medium',
+    year: 'year',
+    philosophy: 'philosophy',
+    caption: 'description',
+    image: 'image_url',
+    thumbnail: 'thumbnail_url',
+    imagePath: 'image_path',
+    isPublished: 'is_published',
+    featured: 'featured',
+  };
 
-    const current = list[index];
-    const newTitle = updatedFields.title !== undefined ? updatedFields.title.trim() : current.title;
-    const slug = updatedFields.slug || (newTitle !== current.title ? generateSlug(newTitle) : current.slug);
-    const category = updatedFields.category || current.category;
-    const isUnfinished = category === 'Unfinished Works';
-    const status = updatedFields.status || (isUnfinished ? 'In Progress' : current.status);
-
-    const dbStatus = (status || '').toLowerCase().includes('sold')
-      ? 'sold'
-      : (status || '').toLowerCase().includes('not')
-      ? 'not_for_sale'
-      : isUnfinished
-      ? 'in_progress'
-      : 'available';
-
-    // Prepare Supabase update payload
-    const updatePayload = {
-      title: newTitle,
-      slug,
-      category,
-      status: dbStatus,
-      dimensions: updatedFields.dimensions !== undefined ? updatedFields.dimensions : current.dimensions,
-      medium: updatedFields.medium !== undefined ? updatedFields.medium : current.medium,
-      year: updatedFields.year !== undefined ? String(updatedFields.year) : String(current.year),
-      philosophy: updatedFields.philosophy !== undefined ? updatedFields.philosophy : current.philosophy,
-      description: updatedFields.caption || updatedFields.philosophy || current.caption,
-      image_url: updatedFields.image || current.image,
-      thumbnail_url: updatedFields.thumbnail || updatedFields.image || current.thumbnail,
-      is_published: updatedFields.isPublished !== undefined ? updatedFields.isPublished : (current.isPublished ?? true),
-      featured: updatedFields.featured !== undefined ? Boolean(updatedFields.featured) : current.featured,
-    };
-
-    if (updatedFields.imagePath) {
-      updatePayload.image_path = updatedFields.imagePath;
-    }
-
-    // 1. Try serverless admin endpoint backed by Service Role Key
-    try {
-      await fetch('/api/admin-artwork', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'update',
-          id: current.id,
-          slug: current.slug,
-          updates: updatePayload,
-        }),
-      });
-    } catch (apiErr) {
-      console.warn('API update fallback:', apiErr.message);
-    }
-
-    // 2. Direct client fallback
-    try {
-      if (current.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(current.id))) {
-        await supabase.from('artworks').update(updatePayload).eq('id', current.id);
-      } else if (current.slug) {
-        await supabase.from('artworks').update(updatePayload).eq('slug', current.slug);
-      }
-    } catch (clientErr) {
-      console.warn('Supabase client update fallback warning:', clientErr.message);
-    }
-
-    const catArray = category.split(',').map(s => s.trim()).filter(Boolean);
-    const isSold = (status || '').toLowerCase().includes('sold') || (status || '').toLowerCase().includes('private') || (status || '').toLowerCase().includes('not');
-    const displayStatus = isSold ? 'Sold' : (isUnfinished || status === 'In Progress' ? 'In Progress' : 'Available');
-
-    const updated = {
-      ...current,
-      ...updatedFields,
-      title: newTitle,
-      slug,
-      category,
-      categories: catArray.length > 0 ? catArray : ['Abstract'],
-      primaryCategory: catArray[0] || 'Abstract',
-      secondaryCategory: catArray[1] || '',
-      status: displayStatus,
-      isSold,
-      image: updatedFields.image || current.image,
-      thumbnail: updatedFields.thumbnail || updatedFields.image || current.thumbnail,
-      localImage: updatedFields.image || current.image,
-      updatedAt: new Date().toISOString()
-    };
-
-    const nextList = [...list];
-    nextList[index] = updated;
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem(MASTER_ARTWORKS_KEY, JSON.stringify(nextList));
-      } catch (storageErr) {
-        console.warn('localStorage quota warning on update:', storageErr);
-      }
-      window.dispatchEvent(new CustomEvent('shalona_artworks_updated', { detail: nextList }));
-    }
-    return updated;
-  } catch (e) {
-    console.error('Failed to update artwork:', e);
-    throw e;
+  for (const [field, column] of Object.entries(columnNames)) {
+    if (Object.hasOwn(fields, field)) updates[column] = fields[field];
   }
+  if (Object.hasOwn(fields, 'status')) {
+    updates.status = { Sold: 'sold', 'In Progress': 'in_progress' }[fields.status] || 'available';
+  }
+  if (!Object.keys(updates).length) return artwork;
+
+  const { data } = await requestArtworkAdmin('update', { id: artwork.id, updates });
+  if (!data) throw new Error('The database did not confirm the artwork changes.');
+  await loadArtworksFromSupabase();
+  return mapSupabaseToArtwork(data);
 }
 
-/**
- * Delete an artwork permanently (Works for ALL artworks - persists to Supabase DB & Storage!)
- */
-export async function deleteArtwork(id) {
-  try {
-    const list = getLiveArtworks();
-    const target = list.find(a => a.id === id || String(a.id) === String(id));
-
-    const targetId = target?.id || id;
-    const targetSlug = target?.slug;
-    const targetTitle = target?.title;
-    const imagePath = target?.imagePath;
-
-    // 1. Trigger server-side persistent deletion via Service Role API (guarantees DB + Storage removal)
-    try {
-      await fetch('/api/admin-artwork', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'delete',
-          id: targetId,
-          slug: targetSlug,
-          title: targetTitle,
-          imagePath,
-        }),
-      });
-    } catch (apiErr) {
-      console.warn('API deletion fallback, attempting direct Supabase delete:', apiErr.message);
-    }
-
-    // 2. Direct client Supabase deletion (handles UUID or slug)
-    try {
-      if (targetId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(targetId))) {
-        await supabase.from('artworks').delete().eq('id', targetId);
-      }
-      if (targetSlug) {
-        await supabase.from('artworks').delete().eq('slug', targetSlug);
-      }
-      if (imagePath) {
-        await supabase.storage.from('artworks').remove([imagePath]).catch(() => {});
-      }
-    } catch (dbErr) {
-      console.warn('Client Supabase delete error:', dbErr.message);
-    }
-
-    // 3. Remove from local store and notify UI components
-    const filtered = list.filter(a => {
-      if (a.id === id || String(a.id) === String(id)) return false;
-      if (targetSlug && a.slug === targetSlug) return false;
-      if (targetTitle && a.title === targetTitle) return false;
-      return true;
-    });
-
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(MASTER_ARTWORKS_KEY, JSON.stringify(filtered));
-      window.dispatchEvent(new CustomEvent('shalona_artworks_updated', { detail: filtered }));
-    }
-    return true;
-  } catch (e) {
-    console.error('Failed to delete artwork:', e);
-    return false;
-  }
+export async function deleteArtwork(artwork) {
+  const { deletedCount } = await requestArtworkAdmin('delete', {
+    id: artwork.id,
+    imagePath: artwork.imagePath,
+  });
+  if (!deletedCount) throw new Error('The artwork could not be deleted. Refresh the inventory.');
+  await loadArtworksFromSupabase();
 }
 
-/**
- * Reorder artworks and update sort_order in Supabase
- */
 export async function reorderArtworks(orderedArtworks) {
-  try {
-    const updatedList = orderedArtworks.map((art, index) => ({
-      ...art,
-      sortOrder: index + 1,
-    }));
-
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(MASTER_ARTWORKS_KEY, JSON.stringify(updatedList));
-      window.dispatchEvent(new CustomEvent('shalona_artworks_updated', { detail: updatedList }));
-    }
-
-    // 1. Persist sort_order updates to Supabase via serverless admin endpoint
-    try {
-      await fetch('/api/admin-artwork', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'reorder',
-          items: updatedList.map((art, idx) => ({
-            id: art.id,
-            slug: art.slug,
-            sort_order: idx + 1,
-          })),
-        }),
-      });
-    } catch (apiErr) {
-      console.warn('API reorder fallback:', apiErr.message);
-    }
-
-    return updatedList;
-  } catch (e) {
-    console.error('Failed to reorder artworks:', e);
-    return orderedArtworks;
-  }
-}
-
-/**
- * Restore original catalogue of 51 artworks from Supabase
- */
-export async function resetToDefaultArtworks() {
-  return await loadArtworksFromSupabase();
+  await requestArtworkAdmin('reorder', {
+    items: orderedArtworks.map((art, index) => ({
+      id: art.id,
+      sort_order: index + 1,
+    })),
+  });
+  await loadArtworksFromSupabase();
 }
 
 /**
@@ -843,12 +615,12 @@ export function compressImageFile(file, maxWidth = 1600, maxHeight = 1600, quali
 /**
  * Export full studio database archive as JSON backup
  */
-export function exportStudioBackup() {
+export function exportStudioBackup(inventory = getLiveArtworks()) {
   const backup = {
     exportedAt: new Date().toISOString(),
     artist: "Shalona Fine Art Atelier, Richterswil",
     categories: getCategories(),
-    artworks: getLiveArtworks(),
+    artworks: inventory,
     journals: getLiveJournals()
   };
 

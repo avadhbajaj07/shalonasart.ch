@@ -7,6 +7,11 @@ import fs from 'fs';
 import path from 'path';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EDITABLE_FIELDS = [
+  'title', 'category', 'status', 'dimensions', 'medium', 'year',
+  'philosophy', 'description', 'image_url', 'thumbnail_url', 'image_path',
+  'is_published', 'featured',
+];
 
 function getServiceKey() {
   if (process.env.SUPABASE_SERVICE_ROLE_KEY) {
@@ -42,8 +47,9 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'POST,OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
+    'Authorization, Content-Type'
   );
+  res.setHeader('Cache-Control', 'no-store');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -54,8 +60,33 @@ export default async function handler(req, res) {
   }
 
   try {
+    const token = req.headers.authorization?.match(/^Bearer (\S+)$/i)?.[1];
+    if (!token) {
+      return res.status(401).json({ error: 'Sign in to manage artworks.' });
+    }
     const supabase = getSupabaseClient();
+    const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+    if (authError || !user) {
+      return res.status(401).json({ error: 'Your session expired. Sign in again.' });
+    }
+    const adminEmail = (process.env.ADMIN_EMAIL || 'info@shalonasart.ch').trim().toLowerCase();
+    if (!user.email_confirmed_at || user.email?.toLowerCase() !== adminEmail) {
+      return res.status(403).json({ error: 'Only the studio administrator can manage artworks.' });
+    }
     const { action, id, slug, title, imagePath, updates, artworkData, items } = req.body || {};
+
+    if (action === 'list') {
+      const artworks = [];
+      const pageSize = 100;
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error } = await supabase.from('artworks').select('*')
+          .order('sort_order').order('id').range(offset, offset + pageSize - 1);
+        if (error) throw error;
+        artworks.push(...data);
+        if (data.length < pageSize) break;
+      }
+      return res.status(200).json({ data: artworks });
+    }
 
     // 1. DELETE ARTWORK
     if (action === 'delete') {
@@ -98,7 +129,7 @@ export default async function handler(req, res) {
       }
 
       // Clean up Supabase storage image file if present
-      if (imagePath) {
+      if (deletedRows.length && imagePath) {
         try {
           await supabase.storage.from('artworks').remove([imagePath]);
         } catch (storageErr) {
@@ -116,38 +147,33 @@ export default async function handler(req, res) {
 
     // 2. UPDATE ARTWORK
     if (action === 'update') {
-      if (!updates || typeof updates !== 'object') {
-        return res.status(400).json({ error: 'updates payload is required.' });
+      if (typeof id !== 'string' || !UUID_REGEX.test(id)) {
+        return res.status(400).json({ error: 'A valid artwork ID is required.' });
       }
-
-      let updatedRows = [];
-
-      if (id && UUID_REGEX.test(String(id))) {
-        const { data, error } = await supabase
-          .from('artworks')
-          .update(updates)
-          .eq('id', id)
-          .select();
-        if (!error && Array.isArray(data) && data.length > 0) {
-          updatedRows = data;
+      if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+        return res.status(400).json({ error: 'Artwork changes are required.' });
+      }
+      const fields = Object.keys(updates);
+      if (!fields.length || fields.some(field => !EDITABLE_FIELDS.includes(field))) {
+        return res.status(400).json({ error: 'The update contains invalid artwork fields.' });
+      }
+      if (Object.hasOwn(updates, 'title')) {
+        if (typeof updates.title !== 'string' || !updates.title.trim()) {
+          return res.status(400).json({ error: 'Enter an artwork title.' });
         }
+        updates.title = updates.title.trim();
       }
 
-      if (updatedRows.length === 0 && slug) {
-        const { data, error } = await supabase
-          .from('artworks')
-          .update(updates)
-          .eq('slug', slug)
-          .select();
-        if (!error && Array.isArray(data) && data.length > 0) {
-          updatedRows = data;
-        }
+      const { data, error } = await supabase.from('artworks')
+        .update(updates).eq('id', id).select().maybeSingle();
+      if (error) throw error;
+      if (!data) {
+        return res.status(404).json({ error: 'This artwork no longer exists. Refresh the inventory.' });
       }
-
       return res.status(200).json({
         success: true,
         action: 'update',
-        data: updatedRows[0] || null,
+        data,
       });
     }
 
@@ -184,9 +210,11 @@ export default async function handler(req, res) {
         const item = items[i];
         const newSort = item.sort_order || i + 1;
         if (item.id && UUID_REGEX.test(String(item.id))) {
-          await supabase.from('artworks').update({ sort_order: newSort }).eq('id', item.id);
+          const { error } = await supabase.from('artworks').update({ sort_order: newSort }).eq('id', item.id);
+          if (error) throw error;
         } else if (item.slug) {
-          await supabase.from('artworks').update({ sort_order: newSort }).eq('slug', item.slug);
+          const { error } = await supabase.from('artworks').update({ sort_order: newSort }).eq('slug', item.slug);
+          if (error) throw error;
         }
       }
 
