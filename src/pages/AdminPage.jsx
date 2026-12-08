@@ -514,6 +514,11 @@ export default function AdminPage() {
 
   const handleTogglePublished = async (art) => {
     const nextPublished = !art.isPublished;
+    if (nextPublished && !art.image) {
+      alert(`Please upload an image for “${art.title}” in Edit before publishing it live.`);
+      handleStartEditArtwork(art);
+      return;
+    }
     try {
       await updateArtwork(art, { isPublished: nextPublished });
       await reloadData();
@@ -1558,23 +1563,37 @@ export default function AdminPage() {
                           {/* Image & Title */}
                           <td className="py-3 px-4">
                             <div className="flex items-center gap-3">
-                              <div 
-                                onClick={() => setPreviewModalImg(art.image)}
-                                className="w-12 h-12 rounded-lg overflow-hidden bg-[#FAF8F3] border border-[#DCD9D0] shrink-0 cursor-pointer hover:opacity-80 transition-opacity"
-                              >
-                                <img
-                                  src={art.image}
-                                  alt={art.title}
-                                  className="w-full h-full object-cover"
-                                  loading="lazy"
-                                />
-                              </div>
+                              {art.image ? (
+                                <div 
+                                  onClick={() => setPreviewModalImg(art.image)}
+                                  className="w-12 h-12 rounded-lg overflow-hidden bg-[#FAF8F3] border border-[#DCD9D0] shrink-0 cursor-pointer hover:opacity-80 transition-opacity"
+                                >
+                                  <img
+                                    src={art.image}
+                                    alt={art.title}
+                                    className="w-full h-full object-cover"
+                                    loading="lazy"
+                                  />
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditArtwork(art)}
+                                  className="w-12 h-12 rounded-lg bg-[#FAF8F3] border border-dashed border-[#A88B57]/60 shrink-0 flex flex-col items-center justify-center text-[#A88B57] hover:bg-[#EFECE4] transition-colors"
+                                  title="No image uploaded — click to upload photo"
+                                >
+                                  <ImageIcon className="w-4 h-4" />
+                                </button>
+                              )}
                               <div>
                                 <p className="font-serif text-sm font-medium text-[#2A2A2A] group-hover:text-[#A88B57] transition-colors">
                                   {art.title}
                                 </p>
                                 <p className="text-[10px] text-[#7A7770] font-mono mt-0.5">
                                   {art.accession || `SHA-${art.year}`}
+                                  {!art.image && (
+                                    <span className="ml-1.5 font-sans text-amber-700 font-medium">· Needs photo</span>
+                                  )}
                                 </p>
                               </div>
                             </div>
@@ -1668,14 +1687,23 @@ export default function AdminPage() {
                               </button>
 
                               {/* View on Site */}
-                              <Link
-                                to={art.category === 'Unfinished Works' ? '/unfinished-works' : `/arts/${art.slug}`}
-                                target="_blank"
-                                className="p-1.5 rounded-lg text-[#7A7770] hover:text-[#2A2A2A] hover:bg-[#FAF8F3] transition-colors"
-                                title="View live on website"
-                              >
-                                <ExternalLink className="w-4 h-4" />
-                              </Link>
+                              {art.isPublished !== false ? (
+                                <Link
+                                  to={art.category === 'Unfinished Works' ? '/unfinished-works' : `/arts/${art.slug}`}
+                                  target="_blank"
+                                  className="p-1.5 rounded-lg text-[#7A7770] hover:text-[#2A2A2A] hover:bg-[#FAF8F3] transition-colors"
+                                  title="View live on website"
+                                >
+                                  <ExternalLink className="w-4 h-4" />
+                                </Link>
+                              ) : (
+                                <span
+                                  className="p-1.5 rounded-lg text-stone-300 cursor-not-allowed"
+                                  title="Draft (hidden) — publish live to view on website"
+                                >
+                                  <ExternalLink className="w-4 h-4" />
+                                </span>
+                              )}
 
                               {/* Edit Artwork */}
                               <button
@@ -2060,14 +2088,26 @@ export default function AdminPage() {
               
               {/* Photo preview & replacement */}
               <div className="flex items-center gap-4 p-3 bg-[#FAF8F3] rounded-xl border border-[#DCD9D0]">
-                <img
-                  src={editArtImage}
-                  alt={editArtTitle}
-                  className="w-20 h-20 rounded-lg object-cover bg-white border border-[#DCD9D0]"
-                />
+                {editArtImage ? (
+                  <img
+                    src={editArtImage}
+                    alt={editArtTitle}
+                    className="w-20 h-20 rounded-lg object-cover bg-white border border-[#DCD9D0]"
+                  />
+                ) : (
+                  <div className="w-20 h-20 rounded-lg bg-white border border-dashed border-[#A88B57]/60 flex flex-col items-center justify-center text-[#A88B57] shrink-0">
+                    <ImageIcon className="w-6 h-6" />
+                  </div>
+                )}
                 <div className="space-y-1.5 flex-1">
-                  <p className="font-semibold text-[#2A2A2A]">Current Artwork Image</p>
-                  <p className="text-[11px] text-[#7A7770]">Tap below to change this image with a new photo</p>
+                  <p className="font-semibold text-[#2A2A2A]">
+                    {editArtImage ? 'Current Artwork Image' : 'No Artwork Image Yet'}
+                  </p>
+                  <p className="text-[11px] text-[#7A7770]">
+                    {editArtImage
+                      ? 'Tap below to change this image with a new photo'
+                      : 'Tap below to upload the real painting photo for this draft'}
+                  </p>
                   
                   <input
                     ref={editArtFileInputRef}
@@ -2082,7 +2122,7 @@ export default function AdminPage() {
                     className="text-[#A88B57] font-semibold hover:underline flex items-center gap-1 text-xs"
                   >
                     <Camera className="w-3.5 h-3.5" />
-                    <span>{isCompressingEditArt ? 'Processing...' : 'Replace Photo'}</span>
+                    <span>{isCompressingEditArt ? 'Processing...' : (editArtImage ? 'Replace Photo' : 'Upload Photo')}</span>
                   </button>
                 </div>
               </div>
